@@ -648,7 +648,7 @@
     "users.listRole": "List roles | List role",
     "users.listRoles": "List roles",
     "users.login": "Login",
-    "users.loginOIDC": "Login with {name}",
+    "users.loginOIDC": "Sign in with {name}",
     "users.logout": "Logout",
     "users.needSuper": "User(s) couldn't be updated. There has to be at least one active Super Admin user.",
     "users.newListRole": "New list role",

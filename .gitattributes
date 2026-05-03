@@ -1,3 +1,11 @@
 frontend/* linguist-vendored
 VERSION export-subst
 * text=auto eol=lf
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.eot binary
