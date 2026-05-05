@@ -218,6 +218,16 @@ func (o *Auth) GetOIDCAuthURL(state, nonce string) string {
 		o.log.Printf("error getting OAuth config: %v", err)
 		return ""
 	}
+	// binarybeachio: NO prompt=select_account override here. Zitadel's default
+	// behavior already matches the platform UX requirement:
+	//   - 0 sessions  → Zitadel login page
+	//   - 1 session   → silent re-approval (the intended UX for the second
+	//                   OIDC dance after oauth2-proxy edge already authed)
+	//   - multiple    → Zitadel's own account picker
+	// Forcing prompt=select_account would show the picker on EVERY listmonk
+	// login including the silent second-dance after the proxy edge, which is
+	// not what we want. (Earlier mine.2 had the override; reverted in mine.4
+	// after confirming Zitadel default matches operator intent.)
 	return cfg.AuthCodeURL(state, oidc.Nonce(nonce))
 }
 
@@ -377,6 +387,32 @@ func (o *Auth) SaveSession(u User, oidcToken string, c echo.Context) error {
 	if err := sess.SetMulti(map[string]any{"user_id": u.ID, "oidc_token": oidcToken}); err != nil {
 		o.log.Printf("error setting login session: %v", err)
 		return echo.NewHTTPError(http.StatusInternalServerError, "error creating session")
+	}
+
+	// binarybeachio: set the `_bb_edge_sub` marker cookie from
+	// `X-Auth-Request-User` (oauth2-proxy injects this with the Zitadel sub
+	// of the platform-edge identity). Read on every authenticated request by
+	// `bbEdgeIdentityMiddleware` (cmd/bb_edge_identity.go) to catch active
+	// identity-switching at the edge that the listmonk session would
+	// otherwise outlast for up to 7 days. Per
+	// docs/conventions/per-app-edge-identity-validation.md.
+	//
+	// SaveSession is the single choke-point all login pathways converge
+	// through (OIDC callback, password form, 2FA second factor, first-time
+	// setup, post-password-reset auto-login). Setting here covers them all.
+	//
+	// Empty header (e.g., dev / Authorization-header API users / health
+	// probes reaching us out of the edge gate) → no-op; the middleware's
+	// "no header → pass through" branch handles them harmlessly.
+	if sub := c.Request().Header.Get("X-Auth-Request-User"); sub != "" {
+		c.SetCookie(&http.Cookie{
+			Name:     "_bb_edge_sub",
+			Value:    sub,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   c.Request().TLS != nil || c.Scheme() == "https",
+			SameSite: http.SameSiteLaxMode,
+		})
 	}
 
 	return nil

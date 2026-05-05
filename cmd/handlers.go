@@ -52,7 +52,12 @@ func initHTTPHandlers(e *echo.Echo, a *App) {
 	// Authenticated non /api handlers.
 	{
 		// Attach a middleware to the group that checks for auth.
-		g := e.Group("", a.auth.Middleware, func(next echo.HandlerFunc) echo.HandlerFunc {
+		// binarybeachio: bbEdgeIdentityMiddleware runs after a.auth.Middleware
+		// so it can read the populated UserHTTPCtxKey + SessionKey. On a
+		// mismatch with X-Auth-Request-User it destroys the session and
+		// replaces UserHTTPCtxKey with an HTTPError, letting the existing
+		// inline redirect-to-login branch below handle the response.
+		g := e.Group("", a.auth.Middleware, a.bbEdgeIdentityMiddleware, func(next echo.HandlerFunc) echo.HandlerFunc {
 			return func(c echo.Context) error {
 				u := c.Get(auth.UserHTTPCtxKey)
 
@@ -84,7 +89,10 @@ func initHTTPHandlers(e *echo.Echo, a *App) {
 			pm = a.auth.Perm
 
 			// Attach a middleware to the group that checks for auth.
-			g = e.Group("", a.auth.Middleware, func(next echo.HandlerFunc) echo.HandlerFunc {
+			// binarybeachio: see /admin group above for why
+			// bbEdgeIdentityMiddleware sits between a.auth.Middleware and
+			// the inline error handler.
+			g = e.Group("", a.auth.Middleware, a.bbEdgeIdentityMiddleware, func(next echo.HandlerFunc) echo.HandlerFunc {
 				return func(c echo.Context) error {
 					u := c.Get(auth.UserHTTPCtxKey)
 
@@ -251,7 +259,25 @@ func initHTTPHandlers(e *echo.Echo, a *App) {
 		g.POST(path.Join(uriAdmin, "/reset"), a.ResetPage)
 
 		if a.cfg.Security.OIDC.Enabled {
+			// Initiator (form-button POST + binarybeachio GET-able alias).
+			// POST is upstream's path — the Vue login page POSTs here when the
+			// user clicks the OIDC button. The GET alias `/auth/oidc/start` is
+			// added by binarybeachio so the platform's Traefik redirectregex
+			// middleware (defined in infrastructure/listmonk/docker-compose.yml)
+			// can 302 unauthed users hitting /admin/login* directly into the
+			// initiator without a form. Both routes call OIDCLogin which reads
+			// `next` via c.FormValue (echo resolves from query params on GET).
+			//
+			// **Critical:** GET /auth/oidc (no /start suffix) must remain bound
+			// to OIDCFinish — that's Zitadel's authorization-code callback
+			// destination (`code=...&state=...` query params). Adding
+			// `g.GET("/auth/oidc", a.OIDCLogin)` here would override the
+			// callback registration in echo's route table (last-wins), causing
+			// Zitadel callbacks to silently re-initiate the dance instead of
+			// finishing it — symptom: "Invalid auth request" with no nonce
+			// cookie. Hit while shipping mine.3 on 2026-05-04. Don't repeat.
 			g.POST("/auth/oidc", a.OIDCLogin)
+			g.GET("/auth/oidc/start", a.OIDCLogin)
 			g.GET("/auth/oidc", a.OIDCFinish)
 		}
 

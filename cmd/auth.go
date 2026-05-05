@@ -170,15 +170,70 @@ func (a *App) Logout(c echo.Context) error {
 	sess := c.Get(auth.SessionKey).(*simplesessions.Session)
 	_ = sess.Destroy()
 
+	// binarybeachio: clear the edge marker cookie alongside the listmonk
+	// session so the next sign-in re-binds it to whichever Zitadel sub the
+	// user authenticates as.
+	clearEdgeIdentityCookie(c)
+
+	// binarybeachio: if BB_LOGOUT_REDIRECT_URL is set, return it so the SPA
+	// hard-navigates to the platform bridge's `/logout` endpoint, which
+	// clears `_bb_oauth2` at the platform edge AND back-channels Zitadel
+	// `end_session`. Without this, the SPA falls back to navigating to "/"
+	// → /admin/ → bridge `/handoff` (SSO flow), which silently re-logs the
+	// user in because the Zitadel session at the edge is still active.
+	// SPA reads the field as `redirectTo` (already camelCase, survives the
+	// frontend's snake→camel transform untouched).
+	if bbLogoutRedirect != "" {
+		return c.JSON(http.StatusOK, okResp{map[string]string{"redirectTo": bbLogoutRedirect}})
+	}
 	return c.JSON(http.StatusOK, okResp{true})
 }
 
 // OIDCLogin initializes an OIDC request and redirects to the OIDC provider for login.
+//
+// binarybeachio: GET-method invocations (from `/auth/oidc/start`, the route
+// the bridge handoff redirects to) bypass the cookie+form-value nonce CSRF
+// check. Reasoning:
+//
+//   - Upstream's CSRF gate exists to ensure the OIDC initiation came from the
+//     legitimate POST form on the login page, where the LoginPage handler set
+//     the nonce cookie that the form's hidden input echoes back. That guards
+//     against an attacker triggering an OIDC dance on a victim's behalf via a
+//     CSRF-style cross-origin request.
+//   - For the bridge handoff path, the user has ALREADY passed through
+//     oauth2-proxy + bridge.binarybeach.io (which is itself behind oauth2-proxy
+//     and runs `isEmailAllowed` per-tenant). The bridge IS the authorization
+//     boundary; if a request reached `/auth/oidc/start`, the user's identity is
+//     already verified at the proxy edge.
+//   - The CSRF risk on GET is also limited to "trigger an OIDC bounce on the
+//     user's browser" — the attacker can't read the resulting tokens.
+//
+// On GET, generate a fresh nonce + cookie and proceed. On POST, keep the
+// upstream CSRF check exactly.
 func (a *App) OIDCLogin(c echo.Context) error {
-	// Verify that the request came from the login page (CSRF).
-	nonce, err := c.Cookie("nonce")
-	if err != nil || nonce.Value == "" || nonce.Value != c.FormValue("nonce") {
-		return echo.NewHTTPError(http.StatusUnauthorized, a.i18n.T("users.invalidRequest"))
+	var nonceValue string
+	if c.Request().Method == http.MethodPost {
+		nonce, err := c.Cookie("nonce")
+		if err != nil || nonce.Value == "" || nonce.Value != c.FormValue("nonce") {
+			return echo.NewHTTPError(http.StatusUnauthorized, a.i18n.T("users.invalidRequest"))
+		}
+		nonceValue = nonce.Value
+	} else {
+		// GET = bridge-initiated. Generate a fresh nonce and set the cookie so
+		// OIDCFinish can validate the round-trip.
+		fresh, err := utils.GenerateRandomString(32)
+		if err != nil {
+			return echo.NewHTTPError(http.StatusInternalServerError, a.i18n.T("globals.messages.internalError"))
+		}
+		nonceValue = fresh
+		c.SetCookie(&http.Cookie{
+			Name:     "nonce",
+			Value:    fresh,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   c.Request().TLS != nil || c.Scheme() == "https",
+			SameSite: http.SameSiteLaxMode,
+		})
 	}
 
 	// Sanitize the URL and make it relative.
@@ -188,7 +243,7 @@ func (a *App) OIDCLogin(c echo.Context) error {
 	}
 
 	// Preparethe OIDC payload to send to the provider.
-	state := oidcState{Nonce: nonce.Value, Next: next}
+	state := oidcState{Nonce: nonceValue, Next: next}
 
 	b, err := json.Marshal(state)
 	if err != nil {
@@ -197,7 +252,7 @@ func (a *App) OIDCLogin(c echo.Context) error {
 	}
 
 	// Redirect to the external OIDC provider.
-	return c.Redirect(http.StatusFound, a.auth.GetOIDCAuthURL(base64.URLEncoding.EncodeToString(b), nonce.Value))
+	return c.Redirect(http.StatusFound, a.auth.GetOIDCAuthURL(base64.URLEncoding.EncodeToString(b), nonceValue))
 }
 
 // OIDCFinish receives the redirect callback from the OIDC provider and completes the handshake.
@@ -244,14 +299,55 @@ func (a *App) OIDCFinish(c echo.Context) error {
 	// Get the user by e-mail received from OIDC.
 	user, userErr := a.core.GetUser(0, "", email)
 	if userErr != nil {
-		// If the user doesn't exist, and auto-creation is enabled, create a new user.
-		if httpErr, ok := userErr.(*echo.HTTPError); ok && httpErr.Code == http.StatusNotFound && a.cfg.Security.OIDC.AutoCreateUsers {
-			u, err := a.createOIDCUser(claims, c)
-			if err != nil {
-				return a.renderLoginPage(c, err)
+		if httpErr, ok := userErr.(*echo.HTTPError); ok && httpErr.Code == http.StatusNotFound {
+			// binarybeachio: BEFORE deciding "auto-create or fail", look up by
+			// USERNAME with the email value. Defends against the upstream
+			// `--install` pattern where the bb-admin row is created with
+			// `email = username + "@listmonk"` (a placeholder suffix the install
+			// command uses for users without a real email — see cmd/install.go).
+			// On first SSO with that placeholder still in the email column, the
+			// by-email lookup misses and the user gets bounced to the login page
+			// even though they ARE provisioned. Recover by looking them up via
+			// username == claim.Email and updating the email field to match.
+			//
+			// This runs regardless of auto_create_users so operator-pre-
+			// provisioned bb-admin / bridge-allowed users sign in cleanly even
+			// when JIT user-creation is intentionally OFF.
+			if existing, byNameErr := a.core.GetUser(0, email, ""); byNameErr == nil {
+				updated, uErr := a.core.UpdateUser(existing.ID, auth.User{
+					Type:          existing.Type,
+					HasPassword:   existing.HasPassword,
+					PasswordLogin: existing.PasswordLogin,
+					Username:      existing.Username,
+					Name: func() string {
+						if claims.Name != "" {
+							return claims.Name
+						}
+						return existing.Name
+					}(),
+					Email:      null.NewString(email, true),
+					UserRoleID: existing.UserRoleID,
+					ListRoleID: existing.ListRoleID,
+					Status:     existing.Status,
+				})
+				if uErr != nil {
+					a.log.Printf("OIDC link: GetUser(username=%q) found id=%d but UpdateUser failed: %v", email, existing.ID, uErr)
+					user = existing
+				} else {
+					user = updated
+				}
+				userErr = nil
+			} else if a.cfg.Security.OIDC.AutoCreateUsers {
+				// Username miss too — fall through to auto-create if enabled.
+				u, err := a.createOIDCUser(claims, c)
+				if err != nil {
+					return a.renderLoginPage(c, err)
+				}
+				user = u
+				userErr = nil
+			} else {
+				return a.renderLoginPage(c, userErr)
 			}
-			user = u
-			userErr = nil
 		} else {
 			return a.renderLoginPage(c, userErr)
 		}
@@ -424,6 +520,42 @@ func (a *App) createOIDCUser(claims auth.OIDCclaim, c echo.Context) (auth.User, 
 	}
 	if name == "" {
 		name = strings.Split(claims.Email, "@")[0]
+	}
+
+	// binarybeachio: link instead of insert when a user already exists with
+	// the SSO email as their USERNAME. Upstream's `--install` creates the
+	// initial Super Admin with `email = username + "@listmonk"` (a literal
+	// placeholder; see cmd/install.go:331). When that user later logs in
+	// via SSO, the email lookup in OIDCFinish misses (the email field has
+	// the @listmonk suffix), this function is called, and CreateUser fails
+	// with users_username_key duplicate-key. Instead: if a user with this
+	// claim's email AS USERNAME already exists, update their email field
+	// to match the OIDC claim and return them. Idempotent for repeat SSO.
+	if existing, err := a.core.GetUser(0, claims.Email, ""); err == nil {
+		// Update email to the SSO-provided value so subsequent SSO logins hit
+		// the by-email path in OIDCFinish (and don't fall back here).
+		updated, uErr := a.core.UpdateUser(existing.ID, auth.User{
+			Type:          existing.Type,
+			HasPassword:   existing.HasPassword,
+			PasswordLogin: existing.PasswordLogin,
+			Username:      existing.Username,
+			Name: func() string {
+				if name != "" {
+					return name
+				}
+				return existing.Name
+			}(),
+			Email:      null.NewString(claims.Email, true),
+			UserRoleID: existing.UserRoleID,
+			ListRoleID: existing.ListRoleID,
+			Status:     existing.Status,
+		})
+		if uErr != nil {
+			a.log.Printf("OIDC link: GetUser(username=%q) found id=%d but UpdateUser failed: %v",
+				claims.Email, existing.ID, uErr)
+			return existing, nil // proceed with the existing row even if email update failed
+		}
+		return updated, nil
 	}
 
 	var listRoleID *int

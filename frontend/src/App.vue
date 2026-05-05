@@ -171,8 +171,14 @@ export default Vue.extend({
     },
 
     doLogout() {
-      this.$api.logout().then(() => {
-        document.location.href = uris.root;
+      // binarybeachio: honor the `redirectTo` field returned by /api/logout
+      // when BB_LOGOUT_REDIRECT_URL is set on the backend. This is the
+      // platform bridge's `/logout` endpoint, which back-channels a Zitadel
+      // `end_session` and clears `_bb_oauth2` at the platform edge so the
+      // user is fully signed out (not just out of listmonk). Falls back to
+      // upstream's hard-nav-to-root for unconfigured deployments.
+      this.$api.logout().then((d) => {
+        document.location.href = (d && d.redirectTo) || uris.root;
       });
     },
 
